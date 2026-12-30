@@ -523,6 +523,8 @@ namespace CoCHD
                                                  (map >= 0 ? MpMapNames[map] : room.Level) + ", " + (mode >= 0 ? MpModeNames[mode] : room.Mode),
                                                  room.Players + "/" + room.MaxPlayers, room.Action);
                     lobbyGrid.Rows[row].Tag = room;
+                    if (room.Joinable)
+                        lobbyGrid.Rows[row].Cells[4] = new DataGridViewButtonCell { Value = room.Action, FlatStyle = FlatStyle.Flat };
                     lobbyGrid.Rows[row].Cells[0].ToolTipText = "Room " + room.Code;
                     if (current != null && current.Code == room.Code)
                         lobbyGrid.CurrentCell = lobbyGrid.Rows[row].Cells[0];
