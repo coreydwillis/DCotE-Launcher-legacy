@@ -449,6 +449,26 @@ static void test_psynet(void)
         opened_kept = host.links[3].used;
         CHECK(used == 0 && opened_kept, "unfinished routes are gone after 5 seconds, and a player's route stays");
     }
+    {
+        uint32_t sent_before;
+        CHECK(host.registered && host.host_secret[0], "host is registered with secret before terminal error tests");
+        mp_directory_said(&host, "PSYRELAY1|ROOM_CLOSED|HOUSE-571", now + MP_PENDING_MS + 300);
+        CHECK(!host.registered && !host.host_secret[0] && !strcmp(host.error, "PsyNet: ROOM_CLOSED"),
+              "ROOM_CLOSED clears registration and host secret");
+        sent_before = host.registers_sent;
+        mp_psynet_update(&host, now + MP_PENDING_MS + MP_REGISTER_MS + 500);
+        CHECK(host.registers_sent == sent_before, "ROOM_CLOSED stops REGISTER3 retries");
+
+        host.registered = 1;
+        snprintf(host.host_secret, sizeof host.host_secret, "%s", "0123456789abcdef0123456789abcdef");
+        host.error[0] = 0;
+        mp_directory_said(&host, "PSYRELAY1|UPDATE_REQUIRED|dcote|13", now + MP_PENDING_MS + MP_REGISTER_MS + 600);
+        CHECK(!host.registered && !host.host_secret[0] && !strcmp(host.error, "PsyNet: UPDATE_REQUIRED"),
+              "UPDATE_REQUIRED clears registration and host secret");
+        sent_before = host.registers_sent;
+        mp_psynet_update(&host, now + MP_PENDING_MS + 2 * MP_REGISTER_MS + 800);
+        CHECK(host.registers_sent == sent_before, "UPDATE_REQUIRED stops REGISTER3 retries");
+    }
     mp_close(&host);
     mp_close_socket(relay.fd);
 #ifdef _WIN32
