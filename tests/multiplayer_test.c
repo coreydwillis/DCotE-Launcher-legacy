@@ -230,9 +230,15 @@ static void relay_pump(TestRelay *r)
             } else {
                 for (j = 0; j < 16 && !(r->rooms[i].routes[j].used && !memcmp(r->rooms[i].routes[j].id, id, MP_LINK_ID)); j++)
                     ;
-                if (j == 16 && d[4] == 'Q')
+                if (j == 16 && d[4] == 'Q') {
+                    int base = 6 + d[5] + MP_LINK_ID;
+                    if (got <= base || strcmp((const char *)d + base, "tok-12345") != 0) {
+                        relay_text(r, &from, "PSYRELAY1|LIST_CHALLENGE|tok-12345");
+                        continue;
+                    }
                     for (j = 0; j < 16 && r->rooms[i].routes[j].used; j++)
                         ;
+                }
                 if (j == 16)
                     continue;
                 if (!r->rooms[i].routes[j].used) {
@@ -250,7 +256,8 @@ static void relay_pump(TestRelay *r)
                         r->tamper = 0;
                     }
                 }
-                sendto(r->fd, (const char *)d, got, 0, (struct sockaddr *)&r->rooms[i].host, sizeof from);
+                int fwd = d[4] == 'Q' ? 6 + d[5] + MP_LINK_ID : got;
+                sendto(r->fd, (const char *)d, fwd, 0, (struct sockaddr *)&r->rooms[i].host, sizeof from);
             }
             r->relayed++;
         } else if (!strncmp((const char *)d, "PSYRELAY1|REGISTER3|", 20)) {
@@ -263,7 +270,7 @@ static void relay_pump(TestRelay *r)
                     break;
                 *s++ = 0;
             }
-            if (n != 13) {
+            if (n != 13 && n != 14) {
                 relay_text(r, &from, "PSYRELAY1|INVALID_ROOM|?");
                 continue;
             }
@@ -289,8 +296,8 @@ static void relay_pump(TestRelay *r)
             r->rooms[i].listed = !strcmp(f[8], "1");
             snprintf(r->rooms[i].game, sizeof r->rooms[i].game, "%s", f[11]);
             {
-                char t[80];
-                snprintf(t, sizeof t, "PSYRELAY1|REGISTERED|%s|127.0.0.1|%u", f[2], ntohs(from.sin_port));
+                char t[160];
+                snprintf(t, sizeof t, "PSYRELAY1|REGISTERED|%s|127.0.0.1|%u|0123456789abcdef0123456789abcdef", f[2], ntohs(from.sin_port));
                 relay_text(r, &from, t);
             }
         }
