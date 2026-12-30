@@ -413,7 +413,7 @@ static void test_psynet(void)
           "a code another game has is taken with a number after it");
     CHECK(a.slot == 1, "and the first room's player stays");
     mp_close(&other);
-    relay_pump(&relay);
+    run_relay(&relay, nets, states, 1, &now, 10);
     CHECK(relay.secret_unregisters > 0, "the host sent its secret on UNREGISTER");
 
     /* the player leaves through the relay */
