@@ -65,6 +65,9 @@ typedef int mp_socket;
 #define MP_ROOM 32            /* PsyNet: the longest room code */
 #define MP_GAME "dcote"       /* PsyNet: this game's ID on psynet-server */
 #define MP_RELAY_PORT 27779
+#define MP_LAN_PORT 39742     /* LAN game finding (#245): hosts broadcast a beacon here; launchers listen */
+#define MP_BEACON_MS 1500u    /* a host's beacon this often */
+#define MP_BEACON "DCOTELAN1"
 #define MP_LINKS 16           /* PsyNet: routes a host keeps (more players than places, for rejoins) */
 #define MP_LINK_ID 16
 #define MP_REGISTER_MS 5000u  /* PsyNet: the host registers its room this often; the directory forgets it after 30 s */
@@ -317,7 +320,18 @@ typedef struct {
     int room_other_game;      /* PsyNet, a joining player: the room answers, but it is another game's */
     int room_tries;           /* PsyNet, the host: room codes tried after the directory said one was taken */
     char room_base[MP_ROOM + 1];   /* PsyNet, the host: the room code the launcher chose */
+    char host_secret[33];          /* PsyNet, the host: 32-hex secret from REGISTERED */
+    char join_token[65];           /* PsyNet, a joining player: proof token from LIST_CHALLENGE */
+    uint32_t last_beacon;     /* LAN (#245), the host: when its beacon last went out */
 } MpNet;
+
+/* A LAN beacon (#245), one line of text so the launchers read it without libraries:
+ *   DCOTELAN1|version|game port|players|max players|mode|level|host name|password|room name
+ * Fields keep no "|" and no control characters; later versions may add fields after the room name. */
+typedef struct {
+    int version, port, players, max_players, password;
+    char mode[24], level[MP_LEVEL], host[MP_NAME], name[49];
+} MpBeacon;
 
 /* ---- logging --------------------------------------------------------------------------------- */
 
@@ -650,6 +664,83 @@ static int mp_room_ok(const char *code)
     return i > 0;
 }
 
+/* the host's LAN beacon (#245): to the whole local network, on MP_LAN_PORT */
+static int mp_beacon_text(const MpNet *n, char *text, size_t size)
+{
+    char name[MP_NAME], level[MP_LEVEL], server[49];
+    mp_field(n->cfg.name, name, sizeof name, 0);
+    mp_field(n->cfg.level, level, sizeof level, 1);
+    mp_field(n->cfg.server_name, server, sizeof server, 0);
+    return snprintf(text, size, MP_BEACON "|%d|%d|%d|%d|%s|%s|%s|0|%s", MP_VERSION, n->cfg.port, mp_players(n),
+                    MP_MAX_PLAYERS, mp_mode_id(n->cfg.mode), level[0] ? level : "01_HOUSE", name[0] ? name : "Host",
+                    server);
+}
+
+/* one beacon, or 0 for anything that isn't one (wrong start, missing or bad numbers, overlong fields) */
+static int mp_beacon_parse(const char *text, MpBeacon *b)
+{
+    const char *f[10];
+    size_t len[10];
+    int k = 0, i;
+    const char *at = text;
+    memset(b, 0, sizeof *b);
+    while (k < 10) {
+        const char *bar = strchr(at, '|');
+        f[k] = at;
+        len[k] = bar ? (size_t)(bar - at) : strlen(at);
+        k++;
+        if (!bar)
+            break;
+        at = bar + 1;
+    }
+    if (k < 9 || len[0] != strlen(MP_BEACON) || memcmp(f[0], MP_BEACON, len[0]))
+        return 0;
+    for (i = 1; i < 5; i++) {
+        size_t c;
+        if (!len[i] || len[i] > 5)
+            return 0;
+        for (c = 0; c < len[i]; c++)
+            if (f[i][c] < '0' || f[i][c] > '9')
+                return 0;
+    }
+    b->version = atoi(f[1]);
+    b->port = atoi(f[2]);
+    b->players = atoi(f[3]);
+    b->max_players = atoi(f[4]);
+    if (b->port < 1 || b->port > 65535 || b->max_players < 1 || b->players > b->max_players)
+        return 0;
+    if (len[5] >= sizeof b->mode || len[6] >= sizeof b->level || len[7] >= sizeof b->host || !len[7] ||
+        len[8] != 1 || (f[8][0] != '0' && f[8][0] != '1') || (k > 9 && len[9] >= sizeof b->name))
+        return 0;
+    memcpy(b->mode, f[5], len[5]);
+    memcpy(b->level, f[6], len[6]);
+    memcpy(b->host, f[7], len[7]);
+    b->password = f[8][0] == '1';
+    if (k > 9)
+        memcpy(b->name, f[9], len[9]);
+    for (i = 5; i < k && i < 10; i++) {   /* no control character in any text field */
+        size_t c;
+        for (c = 0; c < len[i]; c++)
+            if ((unsigned char)f[i][c] < 32 || (unsigned char)f[i][c] == 127)
+                return 0;
+    }
+    return 1;
+}
+
+static void mp_beacon(MpNet *n)
+{
+    char text[200];
+    struct sockaddr_in all;
+    int k = mp_beacon_text(n, text, sizeof text);
+    if (k <= 0 || (size_t)k >= sizeof text)
+        return;
+    memset(&all, 0, sizeof all);
+    all.sin_family = AF_INET;
+    all.sin_addr.s_addr = htonl(0xFFFFFFFFu);   /* this network: routers don't pass it on */
+    all.sin_port = htons(MP_LAN_PORT);
+    sendto(n->fd, text, k, 0, (const struct sockaddr *)&all, sizeof all);   /* errors aren't logged: no LAN is fine */
+}
+
 static void mp_register(MpNet *n)
 {
     char text[400], name[33], server[49], level[17];
@@ -662,9 +753,9 @@ static void mp_register(MpNet *n)
         snprintf(made, sizeof made, "%s's game", name[0] ? name : "Host");
         mp_field(made, server, sizeof server, 0);
     }
-    snprintf(text, sizeof text, "PSYRELAY1|REGISTER3|%s|%d|%d|%s|%s|%s|%d|0|%s|%s|%d", n->cfg.room, mp_players(n),
+    snprintf(text, sizeof text, "PSYRELAY1|REGISTER3|%s|%d|%d|%s|%s|%s|%d|0|%s|%s|%d%s%s", n->cfg.room, mp_players(n),
              MP_MAX_PLAYERS, mp_mode_id(n->cfg.mode), level[0] ? level : "LEVEL", name[0] ? name : "Host",
-             n->cfg.listed ? 1 : 0, server, MP_GAME, MP_VERSION);
+             n->cfg.listed ? 1 : 0, server, MP_GAME, MP_VERSION, n->host_secret[0] ? "|" : "", n->host_secret);
     mp_send_raw(n, (const uint8_t *)text, strlen(text), &n->relay);
     n->registers_sent++;
 }
@@ -674,7 +765,7 @@ static void mp_receive(MpNet *n, const uint8_t *d, int got, const struct sockadd
 /* a "PSYRELAY1|..." answer from the directory */
 static void mp_directory_said(MpNet *n, const char *text, uint32_t now)
 {
-    char cmd[24] = "", rest[64] = "";
+    char cmd[24] = "", rest[128] = "";
     const char *bar = strchr(text + 10, '|');
     size_t k = bar ? (size_t)(bar - (text + 10)) : strlen(text + 10);
     (void)now;
@@ -685,9 +776,36 @@ static void mp_directory_said(MpNet *n, const char *text, uint32_t now)
     if (bar)
         snprintf(rest, sizeof rest, "%s", bar + 1);
     if (!strcmp(cmd, "REGISTERED") && n->cfg.role == MP_HOST) {
+        const char *p = rest;
+        int bar_count = 0;
+        while (*p && bar_count < 3) {
+            if (*p == '|')
+                bar_count++;
+            p++;
+        }
+        if (bar_count == 3 && strlen(p) >= 32) {
+            size_t j;
+            int hex = 1;
+            for (j = 0; j < 32; j++) {
+                char c = p[j];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                    hex = 0;
+            }
+            if (hex && (p[32] == 0 || p[32] == '|')) {
+                memcpy(n->host_secret, p, 32);
+                n->host_secret[32] = 0;
+            }
+        }
         if (!n->registered)
             mp_say(n, "the PsyNet directory has room %s%s", n->cfg.room, n->cfg.listed ? ", in the public list" : "");
         n->registered = 1;
+    } else if (!strcmp(cmd, "LIST_CHALLENGE") && n->cfg.role == MP_JOIN && !n->links[0].ready) {
+        size_t tlen = strlen(rest);
+        if (tlen > 0 && tlen < sizeof n->join_token && !strchr(rest, '|')) {
+            memcpy(n->join_token, rest, tlen + 1);
+            n->last_ask = now ? now : 1;
+            mp_route(n, 0, 'Q', (const uint8_t *)n->join_token, tlen);
+        }
     } else if (!strcmp(cmd, "TAKEN") && n->cfg.role == MP_HOST && n->room_tries >= 8) {
         if (strcmp(n->error, "PsyNet: TAKEN"))
             mp_say(n, "no free room code on the PsyNet directory after %d tries: Host again for a new code", n->room_tries);
@@ -702,6 +820,7 @@ static void mp_directory_said(MpNet *n, const char *text, uint32_t now)
         snprintf(n->cfg.room, sizeof n->cfg.room, "%s", longer);
         n->room_tries++;
         n->registered = 0;
+        n->host_secret[0] = 0;
         n->last_register = now - MP_REGISTER_MS;
     } else if (!strcmp(cmd, "NOTFOUND") && n->cfg.role == MP_JOIN) {
         if (!n->room_missing)
@@ -712,7 +831,14 @@ static void mp_directory_said(MpNet *n, const char *text, uint32_t now)
             mp_say(n, "the PsyNet server doesn't take DCotE games: its operator adds \"%s\" to PSYNET_GAMES", MP_GAME);
         snprintf(n->error, sizeof n->error, "PsyNet: UNSUPPORTED_GAME");
     } else if (!strcmp(cmd, "FULL") || !strcmp(cmd, "RATE_LIMIT") || !strcmp(cmd, "INVALID_NAME") ||
-               !strcmp(cmd, "INVALID_ROOM") || !strcmp(cmd, "BLOCKED_NAME") || !strcmp(cmd, "ERROR")) {
+               !strcmp(cmd, "INVALID_ROOM") || !strcmp(cmd, "BLOCKED_NAME") || !strcmp(cmd, "ROOM_CLOSED") ||
+               !strcmp(cmd, "UPDATE_REQUIRED") || !strcmp(cmd, "ERROR")) {
+        if (!strcmp(cmd, "INVALID_NAME") && n->cfg.role == MP_HOST)
+            n->host_secret[0] = 0;
+        if ((!strcmp(cmd, "ROOM_CLOSED") || !strcmp(cmd, "UPDATE_REQUIRED")) && n->cfg.role == MP_HOST) {
+            n->registered = 0;
+            n->host_secret[0] = 0;
+        }
         if (!n->error[0] || strncmp(n->error, "PsyNet", 6))
             mp_say(n, "the PsyNet directory refused: %s %s", cmd, rest);
         snprintf(n->error, sizeof n->error, "PsyNet: %s", cmd);
@@ -804,7 +930,8 @@ static void mp_psynet_update(MpNet *n, uint32_t now)
 {
     int i;
     if (n->cfg.role == MP_HOST) {
-        if (strcmp(n->error, "PsyNet: TAKEN") && (!n->last_register || now - n->last_register >= MP_REGISTER_MS)) {
+        if (strcmp(n->error, "PsyNet: TAKEN") && strcmp(n->error, "PsyNet: ROOM_CLOSED") &&
+            strcmp(n->error, "PsyNet: UPDATE_REQUIRED") && (!n->last_register || now - n->last_register >= MP_REGISTER_MS)) {
             n->last_register = now ? now : 1;
             mp_register(n);
             if (!n->registered && n->registers_sent == 3) {
@@ -834,7 +961,7 @@ static void mp_psynet_update(MpNet *n, uint32_t now)
     if (!n->links[0].ready) {
         if (!n->last_ask || now - n->last_ask >= MP_JOIN_MS) {
             n->last_ask = now ? now : 1;
-            mp_route(n, 0, 'Q', NULL, 0);
+            mp_route(n, 0, 'Q', n->join_token[0] ? (const uint8_t *)n->join_token : NULL, strlen(n->join_token));
         }
     } else if (!n->links[0].heard && now - n->last_ask >= MP_JOIN_MS) {
         n->last_ask = now ? now : 1;
@@ -940,6 +1067,8 @@ static int mp_open(MpNet *n, const MpConfig *cfg, void (*log)(const char *))
     fcntl(n->fd, F_SETFL, fcntl(n->fd, F_GETFL, 0) | O_NONBLOCK);
 #endif
     if (n->cfg.role == MP_HOST) {
+        int on = 1;
+        setsockopt(n->fd, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof on);   /* for the LAN beacon (#245) */
         n->slot = 0;
         n->peers[0].used = 1;
         memcpy(n->peers[0].name, n->cfg.name, MP_NAME);
@@ -972,8 +1101,9 @@ static void mp_close(MpNet *n)
     if (n->fd == MP_NO_SOCKET)
         return;
     if (n->psynet && n->cfg.role == MP_HOST) {
-        char text[64];
-        snprintf(text, sizeof text, "PSYRELAY1|UNREGISTER|%s", n->cfg.room);
+        char text[128];
+        snprintf(text, sizeof text, "PSYRELAY1|UNREGISTER|%s%s%s", n->cfg.room,
+                 n->host_secret[0] ? "|" : "", n->host_secret);
         mp_send_raw(n, (const uint8_t *)text, strlen(text), &n->relay);
     }
     if (n->cfg.role == MP_JOIN && n->slot >= 0) {
@@ -1655,6 +1785,10 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
     }
 
     mp_world_update(n, now);
+    if (n->cfg.role == MP_HOST && (!n->last_beacon || now - n->last_beacon >= MP_BEACON_MS)) {
+        n->last_beacon = now ? now : 1;
+        mp_beacon(n);
+    }
     if (state && n->slot >= 0 && now - n->last_state >= MP_STATE_MS) {
         n->last_state = now;
         if (n->cfg.role == MP_HOST) {

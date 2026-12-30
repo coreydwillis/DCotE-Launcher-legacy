@@ -159,7 +159,7 @@ typedef struct {
     mp_socket fd;
     struct { int used, listed; char code[MP_ROOM + 1], game[17]; struct sockaddr_in host;
              struct { int used; uint8_t id[MP_LINK_ID]; struct sockaddr_in from; } routes[16]; } rooms[8];
-    int relayed, tamper;   /* tamper: flip a byte of the next sealed datagram to the host */
+    int relayed, tamper, secret_refreshes, secret_unregisters;   /* tamper: flip a byte of the next sealed datagram to the host */
     uint8_t last_to_host[1400];
     int last_to_host_len;
 } TestRelay;
@@ -230,9 +230,15 @@ static void relay_pump(TestRelay *r)
             } else {
                 for (j = 0; j < 16 && !(r->rooms[i].routes[j].used && !memcmp(r->rooms[i].routes[j].id, id, MP_LINK_ID)); j++)
                     ;
-                if (j == 16 && d[4] == 'Q')
+                if (j == 16 && d[4] == 'Q') {
+                    int base = 6 + d[5] + MP_LINK_ID;
+                    if (got <= base || strcmp((const char *)d + base, "tok-12345") != 0) {
+                        relay_text(r, &from, "PSYRELAY1|LIST_CHALLENGE|tok-12345");
+                        continue;
+                    }
                     for (j = 0; j < 16 && r->rooms[i].routes[j].used; j++)
                         ;
+                }
                 if (j == 16)
                     continue;
                 if (!r->rooms[i].routes[j].used) {
@@ -250,7 +256,8 @@ static void relay_pump(TestRelay *r)
                         r->tamper = 0;
                     }
                 }
-                sendto(r->fd, (const char *)d, got, 0, (struct sockaddr *)&r->rooms[i].host, sizeof from);
+                int fwd = d[4] == 'Q' ? 6 + d[5] + MP_LINK_ID : got;
+                sendto(r->fd, (const char *)d, fwd, 0, (struct sockaddr *)&r->rooms[i].host, sizeof from);
             }
             r->relayed++;
         } else if (!strncmp((const char *)d, "PSYRELAY1|REGISTER3|", 20)) {
@@ -263,7 +270,7 @@ static void relay_pump(TestRelay *r)
                     break;
                 *s++ = 0;
             }
-            if (n != 13) {
+            if (n != 13 && n != 14) {
                 relay_text(r, &from, "PSYRELAY1|INVALID_ROOM|?");
                 continue;
             }
@@ -275,6 +282,8 @@ static void relay_pump(TestRelay *r)
                 relay_text(r, &from, t);
                 continue;
             }
+            if (i < 8 && n == 14 && !strcmp(f[13], "0123456789abcdef0123456789abcdef"))
+                r->secret_refreshes++;
             if (i == 8)
                 for (i = 0; i < 8 && r->rooms[i].used; i++)
                     ;
@@ -289,10 +298,14 @@ static void relay_pump(TestRelay *r)
             r->rooms[i].listed = !strcmp(f[8], "1");
             snprintf(r->rooms[i].game, sizeof r->rooms[i].game, "%s", f[11]);
             {
-                char t[80];
-                snprintf(t, sizeof t, "PSYRELAY1|REGISTERED|%s|127.0.0.1|%u", f[2], ntohs(from.sin_port));
+                char t[160];
+                snprintf(t, sizeof t, "PSYRELAY1|REGISTERED|%s|127.0.0.1|%u|0123456789abcdef0123456789abcdef", f[2], ntohs(from.sin_port));
                 relay_text(r, &from, t);
             }
+        } else if (!strncmp((const char *)d, "PSYRELAY1|UNREGISTER|", 21)) {
+            char *bar = strchr((char *)d + 21, '|');
+            if (bar && !strcmp(bar + 1, "0123456789abcdef0123456789abcdef"))
+                r->secret_unregisters++;
         }
     }
 }
@@ -366,6 +379,9 @@ static void test_psynet(void)
     CHECK(mp_remote(&a, 0, now + 1000, &r) && fabsf(r.pos.x - 700) < 1, "the player sees the host move through the relay");
     CHECK(mp_remote(&host, 1, now + 1000, &r) && fabsf(r.pos.x + 300) < 1, "and the host sees the player");
     CHECK(relay.relayed > 20, "the relay carried the game");
+    CHECK(strcmp(host.host_secret, "0123456789abcdef0123456789abcdef") == 0, "the host stored the PsyNet host secret");
+    run_relay(&relay, nets, states, 2, &now, 120);
+    CHECK(relay.secret_refreshes > 0, "the host sent its secret on REGISTER3 refreshes");
 
     /* the world table goes through too */
     mp_world_set(&host, MP_W_DEAD, "01_HOUSE/Cultist1", 1);
@@ -397,6 +413,8 @@ static void test_psynet(void)
           "a code another game has is taken with a number after it");
     CHECK(a.slot == 1, "and the first room's player stays");
     mp_close(&other);
+    run_relay(&relay, nets, states, 1, &now, 10);
+    CHECK(relay.secret_unregisters > 0, "the host sent its secret on UNREGISTER");
 
     /* the player leaves through the relay */
     mp_close(&a);
@@ -430,6 +448,26 @@ static void test_psynet(void)
             used += host.links[i].used && !host.links[i].opened;
         opened_kept = host.links[3].used;
         CHECK(used == 0 && opened_kept, "unfinished routes are gone after 5 seconds, and a player's route stays");
+    }
+    {
+        uint32_t sent_before;
+        CHECK(host.registered && host.host_secret[0], "host is registered with secret before terminal error tests");
+        mp_directory_said(&host, "PSYRELAY1|ROOM_CLOSED|HOUSE-571", now + MP_PENDING_MS + 300);
+        CHECK(!host.registered && !host.host_secret[0] && !strcmp(host.error, "PsyNet: ROOM_CLOSED"),
+              "ROOM_CLOSED clears registration and host secret");
+        sent_before = host.registers_sent;
+        mp_psynet_update(&host, now + MP_PENDING_MS + MP_REGISTER_MS + 500);
+        CHECK(host.registers_sent == sent_before, "ROOM_CLOSED stops REGISTER3 retries");
+
+        host.registered = 1;
+        snprintf(host.host_secret, sizeof host.host_secret, "%s", "0123456789abcdef0123456789abcdef");
+        host.error[0] = 0;
+        mp_directory_said(&host, "PSYRELAY1|UPDATE_REQUIRED|dcote|13", now + MP_PENDING_MS + MP_REGISTER_MS + 600);
+        CHECK(!host.registered && !host.host_secret[0] && !strcmp(host.error, "PsyNet: UPDATE_REQUIRED"),
+              "UPDATE_REQUIRED clears registration and host secret");
+        sent_before = host.registers_sent;
+        mp_psynet_update(&host, now + MP_PENDING_MS + 2 * MP_REGISTER_MS + 800);
+        CHECK(host.registers_sent == sent_before, "UPDATE_REQUIRED stops REGISTER3 retries");
     }
     mp_close(&host);
     mp_close_socket(relay.fd);
