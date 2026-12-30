@@ -188,7 +188,8 @@ namespace CoCHD
                 sony.RemoveAll(p => !p.Alive);
             foreach (var path in HidPaths())
             {
-                if (path.IndexOf("vid_054c", StringComparison.OrdinalIgnoreCase) < 0)
+                // USB HID paths use vid_054c; Bluetooth HID paths on Windows 10/11 use vid&0002054c.
+                if (path.IndexOf("054c", StringComparison.OrdinalIgnoreCase) < 0)
                     continue;
                 lock (sony)
                     if (sony.Exists(p => string.Equals(p.Path, path, StringComparison.OrdinalIgnoreCase)))
